@@ -47,6 +47,7 @@ const PUBLISH_PREFIX  = "/api/publish";
 const FEED_PREFIX     = "/api/feed";
 const DREAM_PREFIX    = "/api/dream";
 const ANIMATE_PREFIX  = "/api/animate";
+const SPEAK_PREFIX    = "/api/speak";
 
 // The dream machine — the imprint's free text-to-image generator. Anonymous,
 // bounded by deterministic daily caps instead of guardrail theater. The
@@ -113,6 +114,25 @@ const ANIMATE_IP_DAILY     = 3;
 const ANIMATE_GLOBAL_DAILY = 10;
 const ANIMATE_MAX_IMAGE    = 8_000_000;  // chars of data URL — the page downsizes first
 
+// Text to speech: Chatterbox (MIT) on our own ZeroGPU Space. The cheapest of
+// the three by a wide margin — plain `@spaces.GPU`, so the 48 GB half-card at
+// 1x quota, and 2-3 s warm for a sentence. Call it a few seconds of the daily
+// pool per utterance against a video clip's minute, which is why the caps here
+// are generous where the video caps are not.
+//
+// 300 characters is the model's own ceiling, not ours: the Space raises an
+// error above it. That's roughly 15 seconds of speech.
+const CHATTERBOX_SPACE_ID  = "novasynchris/chatterbox-tts";
+const CHATTERBOX_SPEAK_URL = "https://novasynchris-chatterbox-tts.hf.space/gradio_api/call/speak";
+const SPEAK_MAX_CHARS      = 300;
+const SPEAK_ATTEMPT_MS     = 45_000;
+const SPEAK_IP_DAILY       = 15;
+const SPEAK_GLOBAL_DAILY   = 100;
+// The 23 the multilingual checkpoint was trained on. Anything else would be
+// silently mispronounced rather than refused, so refuse it here.
+const SPEAK_LANGS = new Set(["en","ar","da","de","el","es","fi","fr","he","hi","it","ja",
+  "ko","ms","nl","no","pl","pt","ru","sv","sw","tr","zh"]);
+
 // Owned posts (POSSE origin) live in posts.json at the root of the content repo —
 // git-as-database, same shape as creators.json. The canonical URL of every post
 // points back to the owned site; the silos only ever get syndicated copies.
@@ -173,7 +193,8 @@ export default {
     const isFeed     = url.pathname.startsWith(FEED_PREFIX);
     const isDream    = url.pathname.startsWith(DREAM_PREFIX);
     const isAnimate  = url.pathname.startsWith(ANIMATE_PREFIX);
-    if (!isComments && !isLikes && !isRegister && !isLinks && !isExternal && !isPublish && !isFeed && !isDream && !isAnimate) {
+    const isSpeak    = url.pathname.startsWith(SPEAK_PREFIX);
+    if (!isComments && !isLikes && !isRegister && !isLinks && !isExternal && !isPublish && !isFeed && !isDream && !isAnimate && !isSpeak) {
       return new Response("not found", { status: 404 });
     }
 
@@ -257,6 +278,13 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
     const suffix = url.pathname.slice(ANIMATE_PREFIX.length);
     if (request.method === "POST" && suffix === "") return animateImage(request, env);
     return jsonError(404, `no route: ${request.method} /api/animate${suffix}`);
+  }
+
+  // ── /api/speak ──────────────────────────────────────────────────
+  if (url.pathname.startsWith(SPEAK_PREFIX)) {
+    const suffix = url.pathname.slice(SPEAK_PREFIX.length);
+    if (request.method === "POST" && suffix === "") return speakText(request, env);
+    return jsonError(404, `no route: ${request.method} /api/speak${suffix}`);
   }
   return jsonError(404, `no route: ${request.method} ${url.pathname}`);
 }
@@ -1534,6 +1562,122 @@ function isDreamAdmin(request: Request, env: Env): boolean {
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
   return diff === 0;
+}
+
+// ─── Speak: text in, a WAV out ──────────────────────────────────────
+//
+// Third of the three, same posture as the other two: anonymous, capped not
+// moderated, stores nothing. Chatterbox is MIT top to bottom, which makes this
+// the only one of the three with no licensing asterisk anywhere in it.
+async function speakText(request: Request, env: Env): Promise<Response> {
+  const payload = await parseJson(request);
+  if (!payload) return jsonError(400, "invalid JSON body");
+  const { text, language, exaggeration, seed } = payload as
+    { text?: string; language?: string; exaggeration?: number; seed?: number };
+
+  if (typeof text !== "string" || !text.trim()) return jsonError(400, "missing text — give it something to say");
+  const words = text.trim();
+  if (words.length > SPEAK_MAX_CHARS) {
+    return jsonError(413, `text too long — ${words.length} characters, and the voice tops out at ${SPEAK_MAX_CHARS}`);
+  }
+  const lang = typeof language === "string" && SPEAK_LANGS.has(language) ? language : "en";
+  // 0.25–2.0 is the model's usable range; the extremes are unstable, so clamp
+  // rather than pass a number through that produces noise.
+  const exag = typeof exaggeration === "number" && Number.isFinite(exaggeration)
+    ? Math.min(2, Math.max(0.25, exaggeration)) : 0.5;
+  const pickedSeed = typeof seed === "number" && Number.isFinite(seed) && seed >= 0 ? Math.floor(seed) : 0;
+
+  const day = new Date().toISOString().slice(0, 10);
+  const admin = isDreamAdmin(request, env);
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  const ipKey = `sip:${ip}:${day}`;
+  const globalKey = `sglobal:${day}`;
+  const [ipCount, globalCount, adminCount] = await Promise.all([
+    env.AA_DREAMS.get(ipKey).then((v) => Number(v ?? 0)),
+    env.AA_DREAMS.get(globalKey).then((v) => Number(v ?? 0)),
+    admin ? env.AA_DREAMS.get(`sadmin:${day}`).then((v) => Number(v ?? 0)) : Promise.resolve(0),
+  ]);
+  if (!admin) {
+    if (globalCount >= SPEAK_GLOBAL_DAILY) return jsonError(429, "the voice has said its piece for today — come back tomorrow");
+    if (ipCount >= SPEAK_IP_DAILY) return jsonError(429, `you've had ${SPEAK_IP_DAILY} readings today — come back tomorrow`);
+  }
+
+  const said = await generateSpeechOnChatterbox(env, { text: words, lang, exag, seed: pickedSeed });
+  if (!said.ok) {
+    if (said.waking) {
+      await kickSpaceAwake(env, CHATTERBOX_SPACE_ID);
+      return jsonError(503, "our babies are still waking up from their nap — give them a minute and try again", { waking: true });
+    }
+    return jsonError(said.status, `upstream ${said.status}: ${said.detail}`);
+  }
+
+  await Promise.all(admin
+    ? [env.AA_DREAMS.put(`sadmin:${day}`, String(adminCount + 1), { expirationTtl: 90000 })]
+    : [
+      env.AA_DREAMS.put(ipKey, String(ipCount + 1), { expirationTtl: 90000 }),
+      env.AA_DREAMS.put(globalKey, String(globalCount + 1), { expirationTtl: 90000 }),
+    ]);
+
+  return jsonOk({
+    speech: {
+      id: `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
+      text: words,
+      language: lang,
+      exaggeration: exag,
+      ...(pickedSeed ? { seed: pickedSeed } : {}),
+      createdAt: new Date().toISOString(),
+      backend: "sovereign",
+    },
+    b64_wav: said.wav,
+    ...(admin ? { admin: true, adminToday: adminCount + 1 } : {}),
+    remaining: admin
+      ? { you: null, today: null }
+      : { you: SPEAK_IP_DAILY - ipCount - 1, today: SPEAK_GLOBAL_DAILY - globalCount - 1 },
+  });
+}
+
+// Chatterbox hands back a file, like FLUX does, so readGradioResult fits as-is.
+// `reference_url` is deliberately left empty: that selects the voice baked into
+// the model's own conditionals instead of reaching for a sample on someone
+// else's storage, which is what the stock Space does on every call.
+async function generateSpeechOnChatterbox(
+  env: Env,
+  opts: { text: string; lang: string; exag: number; seed: number },
+): Promise<
+  | { ok: true; wav: string }
+  | { ok: false; waking: boolean; status: number; detail: string }
+> {
+  const deadline = Date.now() + SPEAK_ATTEMPT_MS;
+  const left = () => Math.max(1_000, deadline - Date.now());
+  const auth = { "Authorization": `Bearer ${env.HF_TOKEN}` };
+  try {
+    // speak(text, language_id, exaggeration, temperature, seed, cfg_weight, reference_url)
+    const queued = await fetch(CHATTERBOX_SPEAK_URL, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ data: [opts.text, opts.lang, opts.exag, 0.8, opts.seed, 0.5, ""] }),
+      signal: AbortSignal.timeout(left()),
+    });
+    if (!queued.ok) {
+      const detail = (await queued.text().catch(() => "")).slice(0, 200);
+      return { ok: false, waking: queued.status >= 500, status: queued.status, detail };
+    }
+    const eventId = ((await queued.json()) as { event_id?: string }).event_id;
+    if (!eventId) return { ok: false, waking: false, status: 502, detail: "no event_id from the space" };
+
+    const stream = await fetch(`${CHATTERBOX_SPEAK_URL}/${eventId}`, { headers: auth, signal: AbortSignal.timeout(left()) });
+    if (!stream.ok || !stream.body) {
+      return { ok: false, waking: stream.status >= 500, status: stream.status, detail: "stream not open" };
+    }
+    const found = await readGradioResult(stream.body, CHATTERBOX_SPACE_ID);
+    if (!found.ok) return { ok: false, waking: false, status: 502, detail: found.detail };
+
+    const file = await fetch(found.url, { headers: auth, signal: AbortSignal.timeout(left()) });
+    if (!file.ok) return { ok: false, waking: false, status: file.status, detail: "audio download failed" };
+    return { ok: true, wav: toBase64(await file.arrayBuffer()) };
+  } catch (e) {
+    return { ok: false, waking: true, status: 504, detail: (e as Error).message };
+  }
 }
 
 // ─── Animate: image in, five seconds of video out ───────────────────
