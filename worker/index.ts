@@ -132,6 +132,20 @@ const SPEAK_GLOBAL_DAILY   = 100;
 // silently mispronounced rather than refused, so refuse it here.
 const SPEAK_LANGS = new Set(["en","ar","da","de","el","es","fi","fr","he","hi","it","ja",
   "ko","ms","nl","no","pl","pt","ru","sv","sw","tr","zh"]);
+// A cloned voice: the caller sends a few seconds of someone speaking and the
+// reading comes back in that voice. The clip is passed to the Space and
+// discarded there; nothing about it is stored, here or anywhere else.
+//
+// The page re-encodes to 10 seconds of 24 kHz mono WAV before sending, which is
+// ~640 KB of base64. The cap leaves room for that and little else — the model
+// conditions on six seconds, so a bigger clip is bytes with nothing to buy.
+const SPEAK_MAX_VOICE   = 1_400_000;
+const SPEAK_VOICE_DATA  = /^data:audio\/(wav|x-wav|wave|vnd\.wave|mpeg|mp3|mp4|aac|ogg|flac|x-flac|webm);base64,[A-Za-z0-9+/=]+$/;
+// An https clip is allowed only from raw.githubusercontent.com. The Space
+// fetches whatever URL it is handed, and this worker is the only thing standing
+// between that fetch and the open internet; a visitor's own repo is the one
+// place a Dream Machine voice legitimately lives.
+const SPEAK_VOICE_HOST  = "raw.githubusercontent.com";
 
 // Owned posts (POSSE origin) live in posts.json at the root of the content repo —
 // git-as-database, same shape as creators.json. The canonical URL of every post
@@ -1572,8 +1586,9 @@ function isDreamAdmin(request: Request, env: Env): boolean {
 async function speakText(request: Request, env: Env): Promise<Response> {
   const payload = await parseJson(request);
   if (!payload) return jsonError(400, "invalid JSON body");
-  const { text, language, exaggeration, seed } = payload as
-    { text?: string; language?: string; exaggeration?: number; seed?: number };
+  const { text, language, exaggeration, seed, voice, consent } = payload as
+    { text?: string; language?: string; exaggeration?: number; seed?: number;
+      voice?: string; consent?: boolean };
 
   if (typeof text !== "string" || !text.trim()) return jsonError(400, "missing text — give it something to say");
   const words = text.trim();
@@ -1586,6 +1601,31 @@ async function speakText(request: Request, env: Env): Promise<Response> {
   const exag = typeof exaggeration === "number" && Number.isFinite(exaggeration)
     ? Math.min(2, Math.max(0.25, exaggeration)) : 0.5;
   const pickedSeed = typeof seed === "number" && Number.isFinite(seed) && seed >= 0 ? Math.floor(seed) : 0;
+
+  // A reference voice, if one was sent. Empty means the voice baked into the
+  // model's own conditionals.
+  let reference = "";
+  if (voice !== undefined && voice !== null && voice !== "") {
+    if (typeof voice !== "string") return jsonError(400, "voice must be a string");
+    if (voice.length > SPEAK_MAX_VOICE) {
+      return jsonError(413, "voice clip too large — ten seconds of mono audio is all the model can use");
+    }
+    const isData = SPEAK_VOICE_DATA.test(voice);
+    let isUrl = false;
+    if (!isData && /^https:\/\//.test(voice)) {
+      try { isUrl = new URL(voice).hostname === SPEAK_VOICE_HOST; } catch { isUrl = false; }
+    }
+    if (!isData && !isUrl) {
+      return jsonError(400, `voice must be an audio data URL or an https link on ${SPEAK_VOICE_HOST}`);
+    }
+    // Cloning someone's voice without their say-so is the one thing this
+    // endpoint can be turned to that the others cannot. We cannot verify the
+    // claim, but we can refuse to act without it being made.
+    if (consent !== true) {
+      return jsonError(400, "cloning a voice needs consent: true — the voice must be yours, or yours to use");
+    }
+    reference = voice;
+  }
 
   const day = new Date().toISOString().slice(0, 10);
   const admin = isDreamAdmin(request, env);
@@ -1602,11 +1642,17 @@ async function speakText(request: Request, env: Env): Promise<Response> {
     if (ipCount >= SPEAK_IP_DAILY) return jsonError(429, `you've had ${SPEAK_IP_DAILY} readings today — come back tomorrow`);
   }
 
-  const said = await generateSpeechOnChatterbox(env, { text: words, lang, exag, seed: pickedSeed });
+  const said = await generateSpeechOnChatterbox(env, { text: words, lang, exag, seed: pickedSeed, reference });
   if (!said.ok) {
     if (said.waking) {
       await kickSpaceAwake(env, CHATTERBOX_SPACE_ID);
       return jsonError(503, "our babies are still waking up from their nap — give them a minute and try again", { waking: true });
+    }
+    // A refusal from the Space is almost always the clip: gr.Error's message
+    // doesn't survive Gradio's SSE stream (it arrives as a bare null), so the
+    // only honest thing to blame is the one input we just added.
+    if (reference) {
+      return jsonError(said.status, "that clip couldn't be used as a voice — try a clearer few seconds of speech");
     }
     return jsonError(said.status, `upstream ${said.status}: ${said.detail}`);
   }
@@ -1625,6 +1671,9 @@ async function speakText(request: Request, env: Env): Promise<Response> {
       language: lang,
       exaggeration: exag,
       ...(pickedSeed ? { seed: pickedSeed } : {}),
+      // The flag, never the clip: the card can say "in a cloned voice" without
+      // a recording of someone's voice ending up in a public repo.
+      ...(reference ? { voice: "cloned" } : {}),
       createdAt: new Date().toISOString(),
       backend: "sovereign",
     },
@@ -1637,12 +1686,14 @@ async function speakText(request: Request, env: Env): Promise<Response> {
 }
 
 // Chatterbox hands back a file, like FLUX does, so readGradioResult fits as-is.
-// `reference_url` is deliberately left empty: that selects the voice baked into
-// the model's own conditionals instead of reaching for a sample on someone
-// else's storage, which is what the stock Space does on every call.
+// An empty `reference` selects the voice baked into the model's own conditionals
+// instead of reaching for a sample on someone else's storage, which is what the
+// stock Space does on every call. A non-empty one is a clip to clone, which our
+// endpoint downloads to disk itself — the stock UI leans on Gradio's filepath
+// component for that, and an API caller has no such step.
 async function generateSpeechOnChatterbox(
   env: Env,
-  opts: { text: string; lang: string; exag: number; seed: number },
+  opts: { text: string; lang: string; exag: number; seed: number; reference?: string },
 ): Promise<
   | { ok: true; wav: string }
   | { ok: false; waking: boolean; status: number; detail: string }
@@ -1651,11 +1702,13 @@ async function generateSpeechOnChatterbox(
   const left = () => Math.max(1_000, deadline - Date.now());
   const auth = { "Authorization": `Bearer ${env.HF_TOKEN}` };
   try {
-    // speak(text, language_id, exaggeration, temperature, seed, cfg_weight, reference_url)
+    // speak(text, language_id, exaggeration, temperature, seed, cfg_weight, reference)
     const queued = await fetch(CHATTERBOX_SPEAK_URL, {
       method: "POST",
       headers: { ...auth, "Content-Type": "application/json" },
-      body: JSON.stringify({ data: [opts.text, opts.lang, opts.exag, 0.8, opts.seed, 0.5, ""] }),
+      body: JSON.stringify({ data: [
+        opts.text, opts.lang, opts.exag, 0.8, opts.seed, 0.5, opts.reference ?? "",
+      ] }),
       signal: AbortSignal.timeout(left()),
     });
     if (!queued.ok) {
