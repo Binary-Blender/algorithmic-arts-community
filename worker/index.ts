@@ -108,11 +108,22 @@ const FLUX_ATTEMPT_MS = 35_000;       // queue + ~5s generation, with room
 const WAN_SPACE_ID         = "novasynchris/wan-i2v";
 const WAN_GENERATE_URL     = "https://novasynchris-wan-i2v.hf.space/gradio_api/call/generate_video";
 const WAN_STEPS            = 4;       // what the distillation LoRA is tuned for
-const WAN_SECONDS          = 5.0;     // 80 frames at 16 fps — the model's ceiling
+const WAN_CLIP_URL         = "https://novasynchris-wan-i2v.hf.space/gradio_api/call/generate_clip";
+const WAN_JOIN_URL         = "https://novasynchris-wan-i2v.hf.space/gradio_api/call/join_clips";
+const WAN_MIN_SECONDS      = 1.0;
+const WAN_MAX_SECONDS      = 5.0;     // 80 frames at 16 fps — the model's ceiling
 const WAN_ATTEMPT_MS       = 80_000;  // ~32 s measured, under Cloudflare's ~100 s
 const ANIMATE_IP_DAILY     = 3;
 const ANIMATE_GLOBAL_DAILY = 10;
 const ANIMATE_MAX_IMAGE    = 8_000_000;  // chars of data URL — the page downsizes first
+// Longer videos are clips joined end to end. Joining costs no GPU, only CPU and
+// bandwidth, so it has its own looser counter: enough to rejoin after an undo.
+// The size cap is about this Worker's 128 MB: the clips sit in memory as the
+// request, the parsed body and the upstream body at once.
+const JOIN_MAX_CLIPS       = 4;           // 20 seconds; drift shows beyond that
+const JOIN_MAX_CHARS       = 20_000_000;  // all clips together, as data URLs
+const JOIN_ATTEMPT_MS      = 45_000;
+const JOIN_IP_DAILY        = 20;
 
 // Text to speech: Chatterbox (MIT) on our own ZeroGPU Space. The cheapest of
 // the three by a wide margin — plain `@spaces.GPU`, so the 48 GB half-card at
@@ -291,6 +302,7 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
   if (url.pathname.startsWith(ANIMATE_PREFIX)) {
     const suffix = url.pathname.slice(ANIMATE_PREFIX.length);
     if (request.method === "POST" && suffix === "") return animateImage(request, env);
+    if (request.method === "POST" && suffix === "/join") return joinClips(request, env);
     return jsonError(404, `no route: ${request.method} /api/animate${suffix}`);
   }
 
@@ -1742,12 +1754,22 @@ async function generateSpeechOnChatterbox(
 async function animateImage(request: Request, env: Env): Promise<Response> {
   const payload = await parseJson(request);
   if (!payload) return jsonError(400, "invalid JSON body");
-  const { image, prompt, seed } = payload as { image?: string; prompt?: string; seed?: number };
+  const { image, prompt, seed, seconds, endImage, continues } = payload as
+    { image?: string; prompt?: string; seed?: number; seconds?: number;
+      endImage?: string; continues?: boolean };
 
-  if (typeof image !== "string" || !/^data:image\/(png|jpeg|webp);base64,/.test(image)) {
-    return jsonError(400, "image must be a PNG, JPEG or WebP data URL");
-  }
+  const isImage = (v: unknown): v is string =>
+    typeof v === "string" && /^data:image\/(png|jpeg|webp);base64,/.test(v);
+  if (!isImage(image)) return jsonError(400, "image must be a PNG, JPEG or WebP data URL");
   if (image.length > ANIMATE_MAX_IMAGE) return jsonError(413, "image too large — the page should downsize it first");
+  if (endImage !== undefined && !isImage(endImage)) {
+    return jsonError(400, "endImage must be a PNG, JPEG or WebP data URL");
+  }
+  if (endImage && endImage.length > ANIMATE_MAX_IMAGE) {
+    return jsonError(413, "end image too large — the page should downsize it first");
+  }
+  const pickedSeconds = typeof seconds === "number" && Number.isFinite(seconds)
+    ? Math.min(WAN_MAX_SECONDS, Math.max(WAN_MIN_SECONDS, seconds)) : WAN_MAX_SECONDS;
   const motion = typeof prompt === "string" && prompt.trim() ? prompt.trim() : "";
   if (!motion) return jsonError(400, "missing prompt — describe the motion you want");
   if (motion.length > 2000) return jsonError(413, "prompt too long (max 2000)");
@@ -1774,7 +1796,14 @@ async function animateImage(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  const made = await generateVideoOnWan(env, { image, prompt: motion, ...(pickedSeed !== undefined ? { seed: pickedSeed } : {}) });
+  const made = await generateVideoOnWan(env, {
+    image,
+    prompt: motion,
+    seconds: pickedSeconds,
+    continues: continues === true,
+    ...(endImage ? { endImage } : {}),
+    ...(pickedSeed !== undefined ? { seed: pickedSeed } : {}),
+  });
   if (!made.ok) {
     if (made.waking) {
       await kickSpaceAwake(env, WAN_SPACE_ID);
@@ -1794,12 +1823,15 @@ async function animateImage(request: Request, env: Env): Promise<Response> {
     video: {
       id: `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
       prompt: motion,
-      seconds: WAN_SECONDS,
+      seconds: pickedSeconds,
       seed: made.seed,
       createdAt: new Date().toISOString(),
       backend: "sovereign",
     },
     b64_mp4: made.mp4,
+    // Where the next clip would pick up, lossless. Not part of `video`, which
+    // the page writes into the visitor's manifest as it stands.
+    ...(made.lastFrame ? { lastFrame: made.lastFrame } : {}),
     ...(admin ? { admin: true, adminToday: adminCount + 1 } : {}),
     remaining: admin
       ? { you: null, today: null }
@@ -1807,31 +1839,100 @@ async function animateImage(request: Request, env: Env): Promise<Response> {
   });
 }
 
+// Several clips in, one MP4 out. Stores nothing, like everything else here. No
+// GPU is involved, so this neither touches nor checks the video counters.
+async function joinClips(request: Request, env: Env): Promise<Response> {
+  // Turn an oversized body away before reading it, where the header allows.
+  if (Number(request.headers.get("Content-Length") ?? 0) > JOIN_MAX_CHARS + 10_000) {
+    return jsonError(413, "those clips are too large to join");
+  }
+  const payload = await parseJson(request);
+  if (!payload) return jsonError(400, "invalid JSON body");
+  const { clips } = payload as { clips?: unknown };
+  if (!Array.isArray(clips) || clips.length < 2 || clips.length > JOIN_MAX_CLIPS) {
+    return jsonError(400, `send 2 to ${JOIN_MAX_CLIPS} clips`);
+  }
+  let chars = 0;
+  for (const c of clips) {
+    if (typeof c !== "string" || !c.startsWith("data:video/mp4;base64,")) {
+      return jsonError(400, "each clip must be an MP4 data URL");
+    }
+    chars += c.length;
+  }
+  if (chars > JOIN_MAX_CHARS) return jsonError(413, "those clips are too large to join");
+
+  const admin = isDreamAdmin(request, env);
+  const day = new Date().toISOString().slice(0, 10);
+  const key = `jip:${request.headers.get("CF-Connecting-IP") ?? "unknown"}:${day}`;
+  if (!admin) {
+    const count = Number((await env.AA_DREAMS.get(key)) ?? 0);
+    if (count >= JOIN_IP_DAILY) return jsonError(429, "that's all the joining for today — come back tomorrow");
+    await env.AA_DREAMS.put(key, String(count + 1), { expirationTtl: 90000 });
+  }
+
+  const done = await callWan(env, WAN_JOIN_URL, [JSON.stringify(clips)], JOIN_ATTEMPT_MS);
+  if (!done.ok) {
+    if (done.waking) {
+      await kickSpaceAwake(env, WAN_SPACE_ID);
+      return jsonError(503, "our babies are still waking up from their nap — give them a minute and try again", { waking: true });
+    }
+    return jsonError(done.status, `upstream ${done.status}: ${done.detail}`);
+  }
+  const mp4 = mp4From(done.data[0]);
+  if (!mp4) return jsonError(502, "space returned no mp4");
+  return jsonOk({ b64_mp4: mp4 });
+}
+
 // One call to the Wan Space. The same three-step Gradio protocol as FLUX, but
 // the result arrives inline: the complete payload is {video: "data:video/mp4;
 // base64,…", seed}, so there is no file to fetch afterwards.
 async function generateVideoOnWan(
   env: Env,
-  opts: { image: string; prompt: string; seed?: number },
+  opts: {
+    image: string; prompt: string; seconds: number; continues: boolean;
+    endImage?: string; seed?: number;
+  },
 ): Promise<
-  | { ok: true; mp4: string; seed: number | undefined }
+  | { ok: true; mp4: string; seed: number | undefined; lastFrame: string | undefined }
   | { ok: false; waking: boolean; status: number; detail: string }
 > {
-  const deadline = Date.now() + WAN_ATTEMPT_MS;
+  // generate_video(image_b64, prompt, steps, negative_prompt, duration_seconds,
+  //                guidance_scale, guidance_scale_2, seed, randomize_seed)
+  // generate_clip takes the same, then end_image_b64 and continues.
+  // Guidance stays at 1.0: the Lightx2v LoRA distils classifier-free guidance
+  // away, so a negative prompt would have nothing to push against.
+  const special = !!opts.endImage || opts.continues;
+  const done = await callWan(env, special ? WAN_CLIP_URL : WAN_GENERATE_URL, [
+    opts.image, opts.prompt, WAN_STEPS, "", opts.seconds, 1.0, 1.0,
+    opts.seed ?? 0, opts.seed === undefined,
+    ...(special ? [opts.endImage ?? "", opts.continues] : []),
+  ], WAN_ATTEMPT_MS);
+  if (!done.ok) return done;
+  const mp4 = mp4From(done.data[0]);
+  if (!mp4) return { ok: false, waking: false, status: 502, detail: "space returned no mp4" };
+  const out = done.data[0] as { seed?: number; last_frame?: string };
+  return { ok: true, mp4, seed: out.seed, lastFrame: out.last_frame };
+}
+
+// The base64 of the MP4 in a Wan Space answer, or null if there isn't one.
+function mp4From(out: unknown): string | null {
+  const video = (out as { video?: unknown } | undefined)?.video;
+  const prefix = "data:video/mp4;base64,";
+  return typeof video === "string" && video.startsWith(prefix) ? video.slice(prefix.length) : null;
+}
+
+async function callWan(env: Env, url: string, data: unknown[], budgetMs: number): Promise<
+  | { ok: true; data: unknown[] }
+  | { ok: false; waking: boolean; status: number; detail: string }
+> {
+  const deadline = Date.now() + budgetMs;
   const left = () => Math.max(1_000, deadline - Date.now());
   const auth = { "Authorization": `Bearer ${env.HF_TOKEN}` };
   try {
-    // generate_video(image_b64, prompt, steps, negative_prompt, duration_seconds,
-    //                guidance_scale, guidance_scale_2, seed, randomize_seed)
-    // Guidance stays at 1.0: the Lightx2v LoRA distils classifier-free guidance
-    // away, so a negative prompt would have nothing to push against.
-    const queued = await fetch(WAN_GENERATE_URL, {
+    const queued = await fetch(url, {
       method: "POST",
       headers: { ...auth, "Content-Type": "application/json" },
-      body: JSON.stringify({ data: [
-        opts.image, opts.prompt, WAN_STEPS, "", WAN_SECONDS, 1.0, 1.0,
-        opts.seed ?? 0, opts.seed === undefined,
-      ] }),
+      body: JSON.stringify({ data }),
       signal: AbortSignal.timeout(left()),
     });
     if (!queued.ok) {
@@ -1841,19 +1942,12 @@ async function generateVideoOnWan(
     const eventId = ((await queued.json()) as { event_id?: string }).event_id;
     if (!eventId) return { ok: false, waking: false, status: 502, detail: "no event_id from the space" };
 
-    const stream = await fetch(`${WAN_GENERATE_URL}/${eventId}`, { headers: auth, signal: AbortSignal.timeout(left()) });
+    const stream = await fetch(`${url}/${eventId}`, { headers: auth, signal: AbortSignal.timeout(left()) });
     if (!stream.ok || !stream.body) {
       return { ok: false, waking: stream.status >= 500, status: stream.status, detail: "stream not open" };
     }
     const done = await readGradioComplete(stream.body);
-    if (!done.ok) return { ok: false, waking: false, status: 502, detail: done.detail };
-
-    const out = done.data[0] as { video?: string; seed?: number } | undefined;
-    const video = out?.video;
-    if (typeof video !== "string" || !video.startsWith("data:video/mp4;base64,")) {
-      return { ok: false, waking: false, status: 502, detail: "space returned no mp4" };
-    }
-    return { ok: true, mp4: video.slice("data:video/mp4;base64,".length), seed: out?.seed };
+    return done.ok ? done : { ok: false, waking: false, status: 502, detail: done.detail };
   } catch (e) {
     return { ok: false, waking: true, status: 504, detail: (e as Error).message };
   }
