@@ -90,10 +90,24 @@ const DREAM_BACKEND_TTL_S    = 2_592_000;
 // successes, while the same token hand-run from a terminal worked every time).
 // So the worker now speaks the Gradio REST protocol itself. BabyAI stays in the
 // chain only as the metered fallback it always was.
-const FLUX_SPACE_ID   = "novasynchris/flux-schnell";
-const FLUX_INFER_URL  = `https://novasynchris-flux-schnell.hf.space/gradio_api/call/infer`;
-const FLUX_STEPS      = 4;            // schnell is a 4-step model; more is waste
-const FLUX_ATTEMPT_MS = 35_000;       // queue + ~5s generation, with room
+//
+// Three models behind one door, all with the same `infer` call. Only Flux has
+// the BabyAI fallback: someone who asked for Qwen must get Qwen or an error,
+// never a Flux picture with the wrong name on it. Without a fallback to leave
+// time for, the other two may wait nearly to Cloudflare's ~100 s.
+const IMAGE_MODELS = {
+  flux: { spaceId: "novasynchris/flux-schnell", steps: 4,  attemptMs: 35_000 },  // a 4-step model; more is waste
+  qwen: { spaceId: "novasynchris/qwen-image",   steps: 8,  attemptMs: 80_000 },  // 3 s warm, 9 s cold (2026-12-22)
+  sd15: { spaceId: "novasynchris/sd15-lora",    steps: 28, attemptMs: 80_000 },  // first use of a LoRA downloads it
+} as const;
+type ImageModel = keyof typeof IMAGE_MODELS;
+const inferUrl = (spaceId: string) => `https://${spaceId.replace("/", "-")}.hf.space/gradio_api/call/infer`;
+// Qwen runs on the full 96 GB card at 2x quota, from the pool video also uses.
+const QWEN_GLOBAL_DAILY = 60;
+// LoRAs load by link, for the house only: it means running a file the caller
+// chose on our GPU. The Space checks the file itself; this checks the link.
+const LORA_LINK = /^https:\/\/huggingface\.co\/[\w.-]+\/[\w.-]+\/(?:blob|resolve)\/[\w.-]+\/[\w./ -]+\.safetensors$/;
+const LORA_MAX_STRENGTH = 1.5;
 
 // Image-to-video: Wan 2.2 I2V-A14B on our own ZeroGPU Space, called directly
 // from the edge for the same reason the images are (Space→Space gets a
@@ -1459,11 +1473,18 @@ interface GoogleIdentity {
 async function dreamImage(request: Request, env: Env): Promise<Response> {
   const payload = await parseJson(request);
   if (!payload) return jsonError(400, "invalid JSON body");
-  const { prompt, size, seed } = payload as { prompt?: string; size?: string; seed?: number };
+  const { prompt, size, seed, model, lora, loraStrength } = payload as {
+    prompt?: string; size?: string; seed?: number; model?: string; lora?: string; loraStrength?: number;
+  };
   if (typeof prompt !== "string" || prompt.trim().length === 0) return jsonError(400, "missing prompt");
   if (prompt.length > 2000) return jsonError(413, "prompt too long (max 2000)");
   const pickedSize = typeof size === "string" && DREAM_SIZES.has(size) ? size : "1024x1024";
   const pickedSeed = typeof seed === "number" && Number.isFinite(seed) && seed >= 0 ? Math.floor(seed) : undefined;
+
+  if (model !== undefined && !(typeof model === "string" && Object.hasOwn(IMAGE_MODELS, model))) {
+    return jsonError(400, "unknown model");
+  }
+  const picked = (model ?? "flux") as ImageModel;
 
   // Deterministic daily caps — the only gate on the free wall. The house holds
   // a key that lifts them: the caps exist to bound what strangers can spend,
@@ -1471,19 +1492,36 @@ async function dreamImage(request: Request, env: Env): Promise<Response> {
   const day = new Date().toISOString().slice(0, 10);
   const admin = isDreamAdmin(request, env);
   const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  const ipKey = `ip:${ip}:${day}`;
-  const globalKey = `global:${day}`;
+  if (picked === "sd15" && !admin) return jsonError(403, "the LoRA bench needs the house key");
+  const link = typeof lora === "string" ? lora.trim().split("?")[0]! : "";
+  if (link && picked !== "sd15") return jsonError(400, "LoRAs only work with the Stable Diffusion model so far");
+  if (link && !LORA_LINK.test(link)) return jsonError(400, "that isn't a link to a .safetensors file on Hugging Face");
+  const strength = typeof loraStrength === "number" && Number.isFinite(loraStrength)
+    ? Math.min(LORA_MAX_STRENGTH, Math.max(0, loraStrength)) : 0.7;
+
+  // One counter per model, added up for the caps. A side-by-side sends two
+  // requests at once, and KV has no atomic add: on one shared key both would
+  // read the same number and one picture would go uncounted.
+  const models = Object.keys(IMAGE_MODELS) as ImageModel[];
+  const tail = (m: ImageModel) => (m === "flux" ? day : `${day}:${m}`);
+  const counts = async (prefix: string) => {
+    const each = await Promise.all(models.map((m) => env.AA_DREAMS.get(`${prefix}:${tail(m)}`).then((v) => Number(v ?? 0))));
+    return { mine: each[models.indexOf(picked)]!, all: each.reduce((x, y) => x + y, 0) };
+  };
   const [ipCount, globalCount, adminCount] = await Promise.all([
-    env.AA_DREAMS.get(ipKey).then((v) => Number(v ?? 0)),
-    env.AA_DREAMS.get(globalKey).then((v) => Number(v ?? 0)),
-    admin ? env.AA_DREAMS.get(`admin:${day}`).then((v) => Number(v ?? 0)) : Promise.resolve(0),
+    counts(`ip:${ip}`),
+    counts("global"),
+    admin ? counts("admin") : Promise.resolve({ mine: 0, all: 0 }),
   ]);
   if (!admin) {
-    if (globalCount >= DREAM_GLOBAL_DAILY) {
+    if (globalCount.all >= DREAM_GLOBAL_DAILY) {
       return jsonError(429, "the wall has dreamed its fill for today — come back tomorrow");
     }
-    if (ipCount >= DREAM_IP_DAILY) {
+    if (ipCount.all >= DREAM_IP_DAILY) {
       return jsonError(429, `you've dreamed ${DREAM_IP_DAILY} today — come back tomorrow`);
+    }
+    if (picked === "qwen" && globalCount.mine >= QWEN_GLOBAL_DAILY) {
+      return jsonError(429, "Qwen has painted its fill for today — Flux is still awake");
     }
   }
 
@@ -1495,21 +1533,33 @@ async function dreamImage(request: Request, env: Env): Promise<Response> {
   let backend: string | undefined;
   let route: "direct" | "babyai";
 
-  const direct = await generateOnSovereignGpu(env, {
+  const direct = await generateOnSovereignGpu(env, picked, {
     prompt: prompt.trim(),
     width: w,
     height: h,
     ...(pickedSeed !== undefined ? { seed: pickedSeed } : {}),
+    extra: picked === "sd15" ? [link, strength] : [],
   });
 
   if (direct.ok) {
     b64 = toBase64(direct.png);
     backend = "sovereign";
     route = "direct";
+  } else if (picked !== "flux") {
+    // A timeout (504) is a slow Space, not a sleeping one, and a restart would
+    // throw away the boot it may be in the middle of.
+    if (!direct.waking) {
+      // What the Space said in its own words ("that file looks made for SDXL"),
+      // when it said something; otherwise the raw detail.
+      const said = /"error":\s*"([^"]+)"/.exec(direct.detail)?.[1];
+      return jsonError(direct.status === 429 ? 429 : 502, said ?? `upstream ${direct.status}: ${direct.detail}`);
+    }
+    if (direct.status !== 504) await kickSpaceAwake(env, IMAGE_MODELS[picked].spaceId);
+    return jsonError(503, "that model is still waking up — give it a few minutes and dream again", { waking: true });
   } else {
     // If the Space is asleep rather than busy, tell it to get up — the page's
     // retries need something to come back to.
-    if (direct.waking) await kickSpaceAwake(env, FLUX_SPACE_ID);
+    if (direct.waking) await kickSpaceAwake(env, IMAGE_MODELS.flux.spaceId);
 
     const attempt = await generateThroughBabyAI(env, JSON.stringify({
       prompt: prompt.trim(),
@@ -1540,10 +1590,10 @@ async function dreamImage(request: Request, env: Env): Promise<Response> {
   await Promise.all([
     recordBackend(env, day, backend ?? "unknown"),
     ...(admin
-      ? [env.AA_DREAMS.put(`admin:${day}`, String(adminCount + 1), { expirationTtl: 90000 })]
+      ? [env.AA_DREAMS.put(`admin:${tail(picked)}`, String(adminCount.mine + 1), { expirationTtl: 90000 })]
       : [
-        env.AA_DREAMS.put(ipKey, String(ipCount + 1), { expirationTtl: 90000 }),
-        env.AA_DREAMS.put(globalKey, String(globalCount + 1), { expirationTtl: 90000 }),
+        env.AA_DREAMS.put(`ip:${ip}:${tail(picked)}`, String(ipCount.mine + 1), { expirationTtl: 90000 }),
+        env.AA_DREAMS.put(`global:${tail(picked)}`, String(globalCount.mine + 1), { expirationTtl: 90000 }),
       ]),
   ]);
 
@@ -1551,6 +1601,8 @@ async function dreamImage(request: Request, env: Env): Promise<Response> {
     id: `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
     prompt: prompt.trim(),
     size: pickedSize,
+    model: picked,
+    ...(link ? { lora: link, loraStrength: strength } : {}),
     ...(pickedSeed !== undefined ? { seed: pickedSeed } : {}),
     createdAt: new Date().toISOString(),
     ...(backend ? { backend } : {}),
@@ -1564,10 +1616,10 @@ async function dreamImage(request: Request, env: Env): Promise<Response> {
     b64_json: b64,
     // `remaining` keeps its shape for everyone. Admins get nulls — "no number
     // applies" — plus the flag the page reads, rather than a fake big number.
-    ...(admin ? { admin: true, adminToday: adminCount + 1 } : {}),
+    ...(admin ? { admin: true, adminToday: adminCount.all + 1 } : {}),
     remaining: admin
       ? { you: null, today: null }
-      : { you: DREAM_IP_DAILY - ipCount - 1, today: DREAM_GLOBAL_DAILY - globalCount - 1 },
+      : { you: DREAM_IP_DAILY - ipCount.all - 1, today: DREAM_GLOBAL_DAILY - globalCount.all - 1 },
   });
 }
 
@@ -2037,22 +2089,25 @@ async function kickSpaceAwake(env: Env, spaceId: string): Promise<void> {
 // Worker has no image library to convert with.
 async function generateOnSovereignGpu(
   env: Env,
-  opts: { prompt: string; width: number; height: number; seed?: number },
+  model: ImageModel,
+  opts: { prompt: string; width: number; height: number; seed?: number; extra?: unknown[] },
 ): Promise<
   | { ok: true; png: ArrayBuffer }
   | { ok: false; waking: boolean; status: number; detail: string }
 > {
   const headers = { "Authorization": `Bearer ${env.HF_TOKEN}`, "Content-Type": "application/json" };
-  const deadline = Date.now() + FLUX_ATTEMPT_MS;
+  const { spaceId, steps, attemptMs } = IMAGE_MODELS[model];
+  const url = inferUrl(spaceId);
+  const deadline = Date.now() + attemptMs;
   const left = () => Math.max(1_000, deadline - Date.now());
 
   try {
-    // infer(prompt, seed, randomize_seed, width, height, num_inference_steps)
-    const queued = await fetch(FLUX_INFER_URL, {
+    // infer(prompt, seed, randomize_seed, width, height, num_inference_steps, ...extra)
+    const queued = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify({
-        data: [opts.prompt, opts.seed ?? 0, opts.seed === undefined, opts.width, opts.height, FLUX_STEPS],
+        data: [opts.prompt, opts.seed ?? 0, opts.seed === undefined, opts.width, opts.height, steps, ...(opts.extra ?? [])],
       }),
       signal: AbortSignal.timeout(left()),
     });
@@ -2066,7 +2121,7 @@ async function generateOnSovereignGpu(
 
     // A 200 here means *queued*, never *succeeded* — the result arrives on the
     // stream, and a bad payload fails inside the app well after this point.
-    const stream = await fetch(`${FLUX_INFER_URL}/${eventId}`, {
+    const stream = await fetch(`${url}/${eventId}`, {
       headers: { "Authorization": `Bearer ${env.HF_TOKEN}` },
       signal: AbortSignal.timeout(left()),
     });
@@ -2074,7 +2129,7 @@ async function generateOnSovereignGpu(
       return { ok: false, waking: stream.status >= 500, status: stream.status, detail: "stream not open" };
     }
 
-    const fileUrl = await readGradioResult(stream.body, FLUX_SPACE_ID);
+    const fileUrl = await readGradioResult(stream.body, spaceId);
     if (!fileUrl.ok) return { ok: false, waking: false, status: 502, detail: fileUrl.detail };
 
     const file = await fetch(fileUrl.url, {
@@ -2122,7 +2177,7 @@ async function readGradioComplete(
   }
 }
 
-// FLUX's output is a file: pull its URL out of the complete payload.
+// An image model's output is a file: pull its URL out of the complete payload.
 async function readGradioResult(
   body: ReadableStream<Uint8Array>,
   spaceId: string,
